@@ -1,0 +1,74 @@
+import { DatabaseSync } from 'node:sqlite';
+
+export type Direction = 'in' | 'out';
+export type Kind = 'text' | 'reaction' | 'voice';
+
+export type MessageRow = {
+  id: number;
+  wa_id: string | null;
+  direction: Direction;
+  kind: Kind;
+  text: string | null;
+  reacted_to: string | null;
+  file_path: string | null;
+  created_at: string;
+  notion_page_id: string | null;
+};
+
+export type NewMessage = {
+  waId: string | null;
+  direction: Direction;
+  kind: Kind;
+  text?: string | null;
+  reactedTo?: string | null;
+  filePath?: string | null;
+  createdAt: string;
+};
+
+export function openDb(path: string) {
+  const db = new DatabaseSync(path);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      wa_id TEXT UNIQUE,
+      direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+      kind TEXT NOT NULL CHECK (kind IN ('text', 'reaction', 'voice')),
+      text TEXT,
+      reacted_to TEXT,
+      file_path TEXT,
+      created_at TEXT NOT NULL,
+      notion_page_id TEXT
+    );
+  `);
+
+  const insert = db.prepare(`
+    INSERT OR IGNORE INTO messages (wa_id, direction, kind, text, reacted_to, file_path, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  const setWaId = db.prepare('UPDATE messages SET wa_id = ? WHERE id = ?');
+  const remove = db.prepare('DELETE FROM messages WHERE id = ?');
+  const exists = db.prepare('SELECT 1 FROM messages WHERE wa_id = ?');
+  const unsynced = db.prepare(
+    "SELECT * FROM messages WHERE kind = 'text' AND notion_page_id IS NULL AND wa_id IS NOT NULL ORDER BY id",
+  );
+  const setNotionPage = db.prepare('UPDATE messages SET notion_page_id = ? WHERE id = ?');
+  const all = db.prepare('SELECT * FROM messages ORDER BY id');
+
+  return {
+    /** Returns the new row ID, or null when a message with that WhatsApp ID is already stored */
+    insert(m: NewMessage): number | null {
+      const r = insert.run(m.waId, m.direction, m.kind, m.text ?? null, m.reactedTo ?? null, m.filePath ?? null, m.createdAt);
+      return r.changes === 0 ? null : Number(r.lastInsertRowid);
+    },
+    setWaId: (id: number, waId: string) => void setWaId.run(waId, id),
+    remove: (id: number) => void remove.run(id),
+    has: (waId: string) => exists.get(waId) !== undefined,
+    unsynced: () => unsynced.all() as MessageRow[],
+    setNotionPage: (id: number, pageId: string) => void setNotionPage.run(pageId, id),
+    all: () => all.all() as MessageRow[],
+    close: () => db.close(),
+  };
+}
+
+export type Db = ReturnType<typeof openDb>;

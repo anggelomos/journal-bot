@@ -1,0 +1,13 @@
+services:
+  journal-bot:
+    build: .
+    container_name: journal-bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+    # The Cloudflare tunnel runs with host networking, so it reaches this at localhost:8787
+    ports:
+      - "127.0.0.1:${PORT:-8787}:${PORT:-8787}"
+    volumes:
+      - ./data:/data
