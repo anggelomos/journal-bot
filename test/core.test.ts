@@ -8,13 +8,21 @@ import { testDb, tmpDir, memLog } from './helpers.ts';
 process.env.TZ = 'America/Montevideo';
 const at = new Date('2026-10-17T17:16:05Z');
 
-function setup(sendText = async (_t: string) => 'OUT1') {
+function setup(
+  sendText = async (_t: string) => 'OUT1',
+  upload?: (rowId: number) => Promise<unknown>,
+) {
   const db = testDb();
   const voiceNotesDir = path.join(tmpDir(), 'voice-notes');
   const notified: WebhookPayload[] = [];
-  const core = createCore({ db, voiceNotesDir, sendText, notify: async (p) => void notified.push(p), log: memLog().log });
-  return { db, core, notified, voiceNotesDir };
+  const uploaded: number[] = [];
+  upload ??= async (rowId) => void uploaded.push(rowId);
+  const { log, lines } = memLog();
+  const core = createCore({ db, voiceNotesDir, sendText, notify: async (p) => void notified.push(p), upload, log });
+  return { db, core, notified, uploaded, voiceNotesDir, lines };
 }
+
+const tick = () => new Promise((r) => setImmediate(r));
 
 test('text is stored and sent to the webhook once', async () => {
   const { db, core, notified } = setup();
@@ -70,4 +78,33 @@ test('failed send is not kept in the journal', async () => {
   const { db, core } = setup(async () => { throw new Error('WhatsApp is not connected'); });
   await assert.rejects(core.sendMessage('hi'), /not connected/);
   assert.equal(db.all().length, 0);
+});
+
+test('incoming text and sent replies are uploaded to Notion right away; reactions and voice notes are not', async () => {
+  const { db, core, uploaded } = setup();
+  await core.handleIncoming({ kind: 'text', id: 'A1', at, text: 'hola' });
+  await core.handleIncoming({ kind: 'reaction', id: 'R1', at, emoji: '👍', reactedTo: 'A1' });
+  await core.handleIncoming({ kind: 'voice', id: 'V1', at, download: async () => Buffer.from('ogg') });
+  await core.sendMessage('¿y vos?');
+  await core.handleIncoming({ kind: 'text', id: 'A1', at, text: 'hola' }); // duplicate delivery
+  await tick();
+  const ids = Object.fromEntries(db.all().map((r) => [r.wa_id, r.id]));
+  assert.deepEqual(uploaded, [ids.A1, ids.OUT1]);
+});
+
+test('a failing or hanging Notion upload never blocks storing, the webhook, or the reply', { timeout: 2000 }, async () => {
+  const cases: [string, (rowId: number) => Promise<unknown>, number][] = [
+    ['rejects', async () => { throw new Error('notion down'); }, 2],
+    ['throws synchronously', (() => { throw new Error('sync throw'); }) as never, 2],
+    ['never settles', () => new Promise<never>(() => {}), 0],
+  ];
+  for (const [name, upload, errors] of cases) {
+    const { db, core, notified, lines } = setup(undefined, upload);
+    await core.handleIncoming({ kind: 'text', id: 'A1', at, text: 'hola' });
+    assert.equal(await core.sendMessage('hi'), 'OUT1', name);
+    await tick();
+    assert.deepEqual(db.all().map((r) => r.wa_id), ['A1', 'OUT1'], name);
+    assert.equal(notified.length, 1, name);
+    assert.equal(lines.filter((l) => l.msg === 'notion upload error').length, errors, name);
+  }
 });

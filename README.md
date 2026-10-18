@@ -1,11 +1,11 @@
 # journal-bot
 
-A WhatsApp journaling core: a Baileys adapter on a spare number, a SQLite log of every message (both sides), a `send_message` MCP tool for the agent, a webhook to a Grok Bot routine for each of my texts, and an hourly sync to Notion LogsDB.
+A WhatsApp journaling core: a Baileys adapter on a spare number, a SQLite log of every message (both sides), a `send_message` MCP tool for the agent, a webhook to a Grok Bot routine for each of my texts, and an upload of each message to Notion LogsDB as it's stored.
 
 ```
 my phone ──WhatsApp──▶ Baileys adapter ──▶ core ──▶ SQLite (data/journal.db, data/voice-notes/)
-                                            │  └──▶ webhook POST to the Grok Bot routine (texts only)
-Grok Bot ──MCP send_message (/mcp, bearer)──┘  └──▶ hourly Notion sync (Type journal / ai)
+                                            │  ├──▶ webhook POST to the Grok Bot routine (my texts only)
+Grok Bot ──MCP send_message (/mcp, bearer)──┘  └──▶ Notion page right away (Type journal / ai), hourly catch-up for failures
 ```
 
 ## Run
@@ -28,7 +28,8 @@ docker compose logs -f  # scan the QR with the bot phone (or open data/qr.png)
 - Reactions: stored, linked to the reacted message by WhatsApp ID. No webhook, no Notion.
 - Voice notes: audio saved as `data/voice-notes/whatsapp_<local ISO time>.ogg` plus a row. No webhook, no Notion.
 - `send_message(text)`: logged as outgoing, sent to me, WhatsApp ID stored. If sending fails, the row is removed and the tool returns an error.
-- Notion: every `SYNC_INTERVAL_MINUTES` (60), text rows without a page ID become LogsDB pages (`Log`, `Date` with offset, `Type` = `journal`/`ai`, no `Tags`). Each page ID is saved right after creation, so nothing is duplicated.
+- Notion: each text message (my journal entries and the replies sent through `send_message`) is stored in SQLite first, then uploaded to LogsDB right away (`Log`, `Date` with offset, `Type` = `journal`/`ai`, no `Tags`). The upload runs in the background: a Notion failure is logged and never blocks storing the message, the webhook, or the MCP reply.
+- Notion catch-up: 10 s after startup and then every `SYNC_INTERVAL_MINUTES` (60), rows whose immediate upload failed are uploaded in order; if there are none, it does nothing. Each page ID is saved right after creation, and a row is never uploaded by both paths at once, so nothing is duplicated.
 
 ## Develop
 

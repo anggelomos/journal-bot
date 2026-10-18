@@ -54,6 +54,7 @@ export function openDb(path: string) {
   );
   const setNotionPage = db.prepare('UPDATE messages SET notion_page_id = ? WHERE id = ?');
   const all = db.prepare('SELECT * FROM messages ORDER BY id');
+  const get = db.prepare('SELECT * FROM messages WHERE id = ?');
 
   return {
     /** Returns the new row ID, or null when a message with that WhatsApp ID is already stored */
@@ -67,6 +68,7 @@ export function openDb(path: string) {
     unsynced: () => unsynced.all() as MessageRow[],
     setNotionPage: (id: number, pageId: string) => void setNotionPage.run(pageId, id),
     all: () => all.all() as MessageRow[],
+    get: (id: number) => get.get(id) as MessageRow | undefined,
     close: () => db.close(),
   };
 }

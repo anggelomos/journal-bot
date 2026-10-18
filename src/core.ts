@@ -17,10 +17,20 @@ export type CoreDeps = {
   voiceNotesDir: string;
   sendText: (text: string) => Promise<string>;
   notify: (payload: WebhookPayload) => Promise<void>;
+  /** Uploads a stored text row to Notion; must not throw */
+  upload?: (rowId: number) => Promise<unknown>;
   log: Logger;
 };
 
-export function createCore({ db, voiceNotesDir, sendText, notify, log }: CoreDeps) {
+export function createCore({ db, voiceNotesDir, sendText, notify, upload, log }: CoreDeps) {
+  // Fire and forget: storing, the webhook, and the MCP reply never wait on Notion
+  function uploadLater(rowId: number) {
+    if (!upload) return;
+    Promise.resolve()
+      .then(() => upload(rowId))
+      .catch((err) => log.error({ err, rowId }, 'notion upload error'));
+  }
+
   async function saveVoiceNote(m: Extract<Incoming, { kind: 'voice' }>): Promise<string | null> {
     try {
       const audio = await m.download();
@@ -48,10 +58,12 @@ export function createCore({ db, voiceNotesDir, sendText, notify, log }: CoreDep
       const createdAt = localIso(m.at);
 
       if (m.kind === 'text') {
-        if (db.insert({ waId: m.id, direction: 'in', kind: 'text', text: m.text, createdAt }) === null) return;
+        const rowId = db.insert({ waId: m.id, direction: 'in', kind: 'text', text: m.text, createdAt });
+        if (rowId === null) return;
         log.info({ id: m.id }, 'stored text');
         // Fire and forget: the message is already stored, a failed webhook is only logged
         void notify({ id: m.id, text: m.text, received_at: createdAt });
+        uploadLater(rowId);
       } else if (m.kind === 'reaction') {
         db.insert({ waId: m.id, direction: 'in', kind: 'reaction', text: m.emoji, reactedTo: m.reactedTo, createdAt });
         log.info({ id: m.id, reactedTo: m.reactedTo }, 'stored reaction');
@@ -70,6 +82,7 @@ export function createCore({ db, voiceNotesDir, sendText, notify, log }: CoreDep
         const waId = await sendText(text);
         db.setWaId(rowId, waId);
         log.info({ id: waId }, 'sent text');
+        uploadLater(rowId);
         return waId;
       } catch (err) {
         // Not delivered, so it shouldn't end up in the journal

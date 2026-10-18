@@ -14,6 +14,11 @@ const db = openDb(config.dbPath);
 
 let whatsapp: Awaited<ReturnType<typeof startWhatsApp>> | undefined;
 
+const notion =
+  config.notionToken && config.notionDataSourceId
+    ? createNotionSync({ db, token: config.notionToken, dataSourceId: config.notionDataSourceId, log })
+    : undefined;
+
 const core = createCore({
   db,
   voiceNotesDir: config.voiceNotesDir,
@@ -22,6 +27,7 @@ const core = createCore({
     return whatsapp.sendText(text);
   },
   notify: createWebhook(config.webhookUrl, config.webhookKey, log),
+  upload: notion?.upload,
   log,
 });
 
@@ -36,10 +42,11 @@ whatsapp = await startWhatsApp({
   log,
 });
 
-if (config.notionToken && config.notionDataSourceId) {
-  const sync = createNotionSync({ db, token: config.notionToken, dataSourceId: config.notionDataSourceId, log });
-  setInterval(() => void sync(), config.syncIntervalMs);
-  log.info({ everyMinutes: config.syncIntervalMs / 60_000 }, 'notion sync scheduled');
+if (notion) {
+  // Also once shortly after startup, for rows left pending before a restart
+  setTimeout(() => void notion.catchUp(), 10_000);
+  setInterval(() => void notion.catchUp(), config.syncIntervalMs);
+  log.info({ catchUpEveryMinutes: config.syncIntervalMs / 60_000 }, 'notion upload on store, with catch-up scheduled');
 } else {
   log.warn('NOTION_TOKEN or NOTION_DATA_SOURCE_ID missing; notion sync is off');
 }

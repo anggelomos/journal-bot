@@ -23,49 +23,79 @@ function pageBody(dataSourceId: string, row: MessageRow) {
   };
 }
 
+const syncable = (row: MessageRow | undefined): row is MessageRow =>
+  !!row && row.kind === 'text' && row.wa_id !== null && row.notion_page_id === null;
+
 export function createNotionSync(opts: { db: Db; token: string; dataSourceId: string; log: Logger; fetch?: typeof fetch }) {
   const { db, token, dataSourceId, log } = opts;
   const doFetch = opts.fetch ?? fetch;
-  let running = false;
+  // Rows with an upload in progress, so the immediate upload and the catch-up never both create a page
+  const inFlight = new Set<number>();
+  let catchingUp = false;
 
-  /** Creates one LogsDB page per unsynced text message. Returns how many pages were created. */
-  return async function sync(): Promise<number> {
-    if (running) return 0;
-    running = true;
-    let created = 0;
+  type Result = 'created' | 'skipped' | 'failed';
+
+  async function uploadRow(rowId: number): Promise<Result> {
+    // Read the row fresh: it may have been uploaded since the caller looked at it
+    const row = db.get(rowId);
+    if (!syncable(row) || inFlight.has(row.id)) return 'skipped';
+    inFlight.add(row.id);
     try {
-      const rows = db.unsynced();
+      const res = await doFetch('https://api.notion.com/v1/pages', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Notion-Version': NOTION_VERSION,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(pageBody(dataSourceId, row)),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!res.ok) {
+        log.error({ status: res.status, body: (await res.text()).slice(0, 500), rowId: row.id }, 'notion upload failed');
+        return 'failed';
+      }
+      const page = (await res.json()) as { id: string };
+      // Saved right away so a crash doesn't create a duplicate on the next catch-up
+      db.setNotionPage(row.id, page.id);
+      log.info({ rowId: row.id, pageId: page.id }, 'notion page created');
+      return 'created';
+    } catch (err) {
+      log.error({ err, rowId: row.id }, 'notion upload error');
+      return 'failed';
+    } finally {
+      inFlight.delete(row.id);
+    }
+  }
+
+  return {
+    /** Uploads one stored message right away. Never throws; a failure is left for the catch-up. */
+    upload: uploadRow,
+
+    /** Hourly pass for rows whose immediate upload failed. Returns how many pages were created. */
+    async catchUp(): Promise<number> {
+      if (catchingUp) return 0;
+      const rows = db.unsynced().filter((row) => !inFlight.has(row.id));
       if (rows.length === 0) {
-        log.debug('notion sync: nothing new');
+        log.debug('notion catch-up: nothing pending');
         return 0;
       }
-      for (const row of rows) {
-        const res = await doFetch('https://api.notion.com/v1/pages', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Notion-Version': NOTION_VERSION,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(pageBody(dataSourceId, row)),
-          signal: AbortSignal.timeout(30_000),
-        });
-        if (!res.ok) {
-          // Stop here and keep the order; the rest goes in the next run
-          log.error({ status: res.status, body: (await res.text()).slice(0, 500), rowId: row.id }, 'notion sync failed');
-          break;
+      catchingUp = true;
+      let created = 0;
+      try {
+        for (const row of rows) {
+          const result = await uploadRow(row.id);
+          // Stop at the first failure and keep the order; the rest waits for the next pass
+          if (result === 'failed') break;
+          if (result === 'created') created++;
         }
-        const page = (await res.json()) as { id: string };
-        // Saved right away so a crash mid-run doesn't create duplicates next time
-        db.setNotionPage(row.id, page.id);
-        created++;
+        log.info({ created, pending: db.unsynced().length }, 'notion catch-up done');
+      } finally {
+        catchingUp = false;
       }
-      log.info({ created, pending: rows.length - created }, 'notion sync done');
-    } catch (err) {
-      log.error({ err, created }, 'notion sync error');
-    } finally {
-      running = false;
-    }
-    return created;
+      return created;
+    },
   };
 }
+
+export type NotionSync = ReturnType<typeof createNotionSync>;
