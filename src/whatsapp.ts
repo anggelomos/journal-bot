@@ -19,26 +19,65 @@ import {
   isJidNewsletter,
   type WAMessage,
   type WASocket,
+  type proto,
 } from 'baileys';
 import type { Incoming } from './core.ts';
 import type { Logger } from './log.ts';
 
 const userOf = (jid: string | null | undefined) => (jid ? jidDecode(jid)?.user : undefined);
 
+function quoteText(quoted: proto.IMessage | null | undefined): string | null {
+  const content = normalizeMessageContent(quoted);
+  if (!content) return null;
+  const text = content.conversation ?? content.extendedTextMessage?.text;
+  if (text) return text;
+  if (content.imageMessage) return content.imageMessage.caption ? `[image] ${content.imageMessage.caption}` : '[image]';
+  if (content.audioMessage) return '[audio]';
+  return null;
+}
+
+export type ParseOptions = {
+  download: () => Promise<Buffer>;
+  /** True when a JID is the bot's own account, to tell who wrote a quoted message */
+  isBot: (jid: string) => boolean;
+};
+
 /** Turns a Baileys message into a core message. Returns null for anything the core doesn't store. */
-export function parseMessage(msg: WAMessage, download: () => Promise<Buffer>): Incoming | null {
+export function parseMessage(msg: WAMessage, { download, isBot }: ParseOptions): Incoming | null {
   const id = msg.key.id;
   const content = normalizeMessageContent(msg.message);
   if (!id || !content) return null;
   const at = new Date(Number(msg.messageTimestamp ?? Date.now() / 1000) * 1000);
+  const chatJid = msg.key.remoteJid ?? null;
+
+  const context = content.extendedTextMessage?.contextInfo ?? content.imageMessage?.contextInfo ?? content.audioMessage?.contextInfo;
+  const quoted = context?.stanzaId
+    ? {
+        id: context.stanzaId,
+        text: quoteText(context.quotedMessage),
+        fromBot: context.participant ? isBot(context.participant) : undefined,
+      }
+    : null;
+  const base = { id, at, chatJid, quoted };
 
   const text = content.conversation ?? content.extendedTextMessage?.text;
-  if (text) return { kind: 'text', id, at, text };
+  if (text) return { ...base, kind: 'text', text };
+
+  const image = content.imageMessage;
+  if (image) {
+    return {
+      ...base, kind: 'image', caption: image.caption ?? '', mimeType: image.mimetype ?? 'image/jpeg',
+      width: image.width ?? null, height: image.height ?? null, download,
+    };
+  }
+
+  const audio = content.audioMessage;
+  if (audio) {
+    return { ...base, kind: 'audio', mimeType: audio.mimetype ?? 'audio/ogg', seconds: audio.seconds ?? null, ptt: !!audio.ptt, download };
+  }
 
   const reaction = content.reactionMessage;
-  if (reaction?.key?.id) return { kind: 'reaction', id, at, emoji: reaction.text ?? '', reactedTo: reaction.key.id };
-
-  if (content.audioMessage) return { kind: 'voice', id, at, download };
+  if (reaction?.key?.id) return { id, at, chatJid, kind: 'reaction', emoji: reaction.text ?? '', reactedTo: reaction.key.id };
   return null;
 }
 
@@ -160,9 +199,11 @@ export async function startWhatsApp({ authDir, myNumber, botNumber, onMessage, l
             log.debug({ jid: msg.key.remoteJid, fromMe: msg.key.fromMe }, 'ignored message');
             continue;
           }
-          const parsed = parseMessage(msg, () =>
-            downloadMediaMessage(msg, 'buffer', {}, { logger: baileysLog, reuploadRequest: current.updateMediaMessage }),
-          );
+          const parsed = parseMessage(msg, {
+            download: () =>
+              downloadMediaMessage(msg, 'buffer', {}, { logger: baileysLog, reuploadRequest: current.updateMediaMessage }),
+            isBot: (jid) => [current.user?.id, current.user?.lid].some((own) => own && userOf(own) === userOf(jid)),
+          });
           if (parsed) await onMessage(parsed);
           else log.debug({ id: msg.key.id }, 'unsupported message type');
         } catch (err) {
@@ -178,6 +219,14 @@ export async function startWhatsApp({ authDir, myNumber, botNumber, onMessage, l
     async sendText(text: string): Promise<string> {
       if (!sock || !connected) throw new Error('WhatsApp is not connected');
       const sent = await sock.sendMessage(myJid, { text });
+      if (!sent?.key.id) throw new Error('WhatsApp returned no message ID');
+      return sent.key.id;
+    },
+    async sendReaction(target: { id: string; chatJid: string | null; fromMe: boolean }, emoji: string): Promise<string> {
+      if (!sock || !connected) throw new Error('WhatsApp is not connected');
+      // React in the chat the message came in on (it may be addressed by LID)
+      const chat = target.chatJid ?? myJid;
+      const sent = await sock.sendMessage(chat, { react: { text: emoji, key: { remoteJid: chat, fromMe: target.fromMe, id: target.id } } });
       if (!sent?.key.id) throw new Error('WhatsApp returned no message ID');
       return sent.key.id;
     },

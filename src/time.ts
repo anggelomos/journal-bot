@@ -12,8 +12,11 @@ export function localIso(date: Date): string {
   );
 }
 
-/** Filesystem-safe voice note name, e.g. whatsapp_2026-10-17T14-16-05-0300.ogg */
-export function voiceNoteName(date: Date): string {
+/** Filesystem-safe media file name, e.g. whatsapp_2026-10-17T14-16-05-0300.ogg */
+export function mediaName(date: Date, ext: string): string {
   const [day, time] = localIso(date).split('T');
-  return `whatsapp_${day}T${time.replaceAll(':', '-').replace(/([+-]\d\d)-(\d\d)$/, '$1$2')}.ogg`;
+  return `whatsapp_${day}T${time.replaceAll(':', '-').replace(/([+-]\d\d)-(\d\d)$/, '$1$2')}.${ext}`;
 }
+
+export const voiceNoteName = (date: Date) => mediaName(date, 'ogg');
+

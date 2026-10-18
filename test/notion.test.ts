@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chunk, createNotionSync } from '../src/notion.ts';
-import { testDb, memLog } from './helpers.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { testDb, tmpDir, memLog } from './helpers.ts';
 
 type Fake = { fetch: typeof globalThis.fetch; bodies: any[]; fail: boolean; release?: () => void };
 
@@ -55,11 +57,10 @@ test('upload creates one page with the right properties and saves its ID', async
   assert.equal(notion.bodies.length, 2);
 });
 
-test('upload skips reactions, voice notes, and outgoing rows not sent yet', async () => {
+test('upload skips reactions and outgoing rows not sent yet', async () => {
   const db = testDb();
   const ids = [
     db.insert({ waId: 'R1', direction: 'in', kind: 'reaction', text: '👍', reactedTo: 'A1', createdAt: '2026-10-17T14:16:06-03:00' })!,
-    db.insert({ waId: 'V1', direction: 'in', kind: 'voice', filePath: '/x.ogg', createdAt: '2026-10-17T14:16:07-03:00' })!,
     db.insert(text(null, 'sending…', 'out'))!,
   ];
   const notion = fakeNotion();
@@ -67,6 +68,82 @@ test('upload skips reactions, voice notes, and outgoing rows not sent yet', asyn
   for (const id of ids) assert.equal(await sync.upload(id), 'skipped');
   assert.equal(await sync.catchUp(), 0);
   assert.equal(notion.bodies.length, 0);
+});
+
+/** Routes Notion API calls: file upload create, file send, page create */
+function fakeNotionWithFiles(opts: { failFileStep?: 'create' | 'send' } = {}) {
+  const calls: { url: string; body: any }[] = [];
+  const fetch = (async (url: string, init: RequestInit) => {
+    if (url === 'https://api.notion.com/v1/file_uploads') {
+      calls.push({ url, body: JSON.parse(init.body as string) });
+      if (opts.failFileStep === 'create') return new Response('{"message":"too big"}', { status: 400 });
+      return Response.json({ id: 'fu-1', status: 'pending' });
+    }
+    if (url.endsWith('/send')) {
+      const form = init.body as FormData;
+      const file = form.get('file') as File;
+      calls.push({ url, body: { name: file.name, type: file.type, text: await file.text() } });
+      if (opts.failFileStep === 'send') return new Response('{}', { status: 500 });
+      return Response.json({ id: 'fu-1', status: 'uploaded' });
+    }
+    calls.push({ url, body: JSON.parse(init.body as string) });
+    return Response.json({ id: 'page-1' });
+  }) as typeof globalThis.fetch;
+  return { fetch, calls };
+}
+
+test('media rows get a marker in Log and the file attached as an image or audio block', async () => {
+  const dir = tmpDir();
+  const db = testDb();
+  const img = path.join(dir, 'whatsapp_2026-10-17T14-16-05-0300.jpg');
+  const ogg = path.join(dir, 'whatsapp_2026-10-17T14-16-09-0300.ogg');
+  fs.writeFileSync(img, 'jpeg-bytes');
+  fs.writeFileSync(ogg, 'ogg-bytes');
+  const imageId = db.insert({ waId: 'I1', direction: 'in', kind: 'image', text: 'my lunch', filePath: img, mimeType: 'image/jpeg', createdAt: '2026-10-17T14:16:05-03:00' })!;
+  const audioId = db.insert({ waId: 'V1', direction: 'in', kind: 'audio', filePath: ogg, mimeType: 'audio/ogg', durationS: 42, createdAt: '2026-10-17T14:16:09-03:00' })!;
+
+  const notion = fakeNotionWithFiles();
+  const sync = createNotionSync({ db, token: 't', dataSourceId: 'ds', log: memLog().log, fetch: notion.fetch });
+  assert.equal(await sync.upload(imageId), 'created');
+  assert.deepEqual(notion.calls.map((c) => c.url), [
+    'https://api.notion.com/v1/file_uploads',
+    'https://api.notion.com/v1/file_uploads/fu-1/send',
+    'https://api.notion.com/v1/pages',
+  ]);
+  assert.deepEqual(notion.calls[0].body, { filename: 'whatsapp_2026-10-17T14-16-05-0300.jpg', content_type: 'image/jpeg' });
+  assert.deepEqual(notion.calls[1].body, { name: 'whatsapp_2026-10-17T14-16-05-0300.jpg', type: 'image/jpeg', text: 'jpeg-bytes' });
+  const page = notion.calls[2].body;
+  assert.equal(page.properties.Log.rich_text[0].text.content, '[image] my lunch');
+  assert.equal(page.properties.Type.select.name, 'journal');
+  assert.deepEqual(page.children, [{ type: 'image', image: { type: 'file_upload', file_upload: { id: 'fu-1' } } }]);
+
+  assert.equal(await sync.upload(audioId), 'created');
+  const audioPage = notion.calls[5].body;
+  assert.equal(audioPage.properties.Log.rich_text[0].text.content, '[audio 0:42]');
+  assert.deepEqual(audioPage.children, [{ type: 'audio', audio: { type: 'file_upload', file_upload: { id: 'fu-1' } } }]);
+});
+
+test('if the file upload fails (or the file is missing) the page is still created with the marker', async () => {
+  for (const failFileStep of ['create', 'send'] as const) {
+    const dir = tmpDir();
+    const db = testDb();
+    const img = path.join(dir, 'a.jpg');
+    fs.writeFileSync(img, 'x');
+    const id = db.insert({ waId: 'I1', direction: 'in', kind: 'image', text: null, filePath: img, mimeType: 'image/jpeg', createdAt: 't' })!;
+    const notion = fakeNotionWithFiles({ failFileStep });
+    const { log, lines } = memLog();
+    const sync = createNotionSync({ db, token: 't', dataSourceId: 'ds', log, fetch: notion.fetch });
+    assert.equal(await sync.upload(id), 'created', failFileStep);
+    const page = notion.calls.at(-1)!.body;
+    assert.equal(page.properties.Log.rich_text[0].text.content, '[image]');
+    assert.equal('children' in page, false);
+    assert.equal(lines.filter((l) => l.level === 'warn').length, 1);
+  }
+  const db = testDb();
+  const id = db.insert({ waId: 'V1', direction: 'in', kind: 'audio', filePath: null, durationS: 3, createdAt: 't' })!;
+  const notion = fakeNotionWithFiles();
+  assert.equal(await createNotionSync({ db, token: 't', dataSourceId: 'ds', log: memLog().log, fetch: notion.fetch }).upload(id), 'created');
+  assert.deepEqual(notion.calls.map((c) => c.url), ['https://api.notion.com/v1/pages']);
 });
 
 test('a failed upload is logged, not thrown, and the catch-up retries it once', async () => {

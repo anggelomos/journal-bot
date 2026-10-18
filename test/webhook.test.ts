@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createWebhook } from '../src/webhook.ts';
+import type { WebhookPayload } from '../src/core.ts';
 import { memLog } from './helpers.ts';
 
 function server(handler: http.RequestListener) {
@@ -11,7 +12,7 @@ function server(handler: http.RequestListener) {
     s.listen(0, () => resolve({ url: `http://127.0.0.1:${(s.address() as AddressInfo).port}/hook`, close: () => { s.closeAllConnections(); s.close(); } })),
   );
 }
-const payload = { id: 'A1', text: 'hola', received_at: '2026-10-17T14:16:05-03:00' };
+const payload: WebhookPayload = { id: 'A1', type: 'text', text: 'hola', received_at: '2026-10-17T14:16:05-03:00', quoted: null, media: null, reaction: null };
 
 test('posts the payload with the sender key', async () => {
   let got: { auth?: string; body?: string; calls: number } = { calls: 0 };
