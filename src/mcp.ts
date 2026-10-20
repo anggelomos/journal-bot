@@ -6,9 +6,11 @@ import { z } from 'zod';
 import type { Core } from './core.ts';
 import { describe } from './db.ts';
 import type { MediaSigner } from './media.ts';
+import { checkImage, decodeBase64Image, fetchImage } from './fetch-image.ts';
 import type { Logger } from './log.ts';
 
-export type AppCore = Pick<Core, 'sendMessage' | 'sendReaction' | 'getMedia'>;
+export type AppCore = Pick<Core, 'sendMessage' | 'sendImage' | 'sendReaction' | 'getMedia'>;
+export type ImageFetcher = (url: string) => Promise<{ data: Buffer; mimeType: string }>;
 
 function tokenMatches(header: string | undefined, token: string): boolean {
   const expected = Buffer.from(`Bearer ${token}`);
@@ -21,8 +23,8 @@ const errorResult = (action: string, err: unknown) => ({
   content: [{ type: 'text' as const, text: `Failed to ${action}: ${(err as Error).message}` }],
 });
 
-function buildServer(core: AppCore) {
-  const server = new McpServer({ name: 'journal-bot', version: '1.1.0' });
+function buildServer(core: AppCore, getImage: ImageFetcher) {
+  const server = new McpServer({ name: 'journal-bot', version: '1.2.0' });
 
   server.registerTool(
     'send_message',
@@ -40,6 +42,38 @@ function buildServer(core: AppCore) {
         return { content: [{ type: 'text', text: `Sent (message_id ${id})` }], structuredContent: { message_id: id } };
       } catch (err) {
         return errorResult('send', err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'send_image',
+    {
+      title: 'Send WhatsApp image',
+      description:
+        'Send an image to the user on WhatsApp, with an optional caption. Give exactly one of image_base64 or url. ' +
+        'JPEG, PNG, or WebP, up to 16 MB. The image is logged in their journal. Returns the message_id.',
+      inputSchema: {
+        image_base64: z.string().optional().describe('The image as base64 (a data: URL also works)'),
+        url: z.string().optional().describe('A public http(s) URL to download the image from'),
+        caption: z.string().max(4096).optional().describe('Optional text shown under the image'),
+      },
+      outputSchema: { message_id: z.string().describe('WhatsApp ID of the sent image') },
+    },
+    async ({ image_base64, url, caption }) => {
+      try {
+        if (!image_base64 === !url) throw new Error('give exactly one of image_base64 or url');
+        let image: { data: Buffer; mimeType: string };
+        if (image_base64) {
+          const data = decodeBase64Image(image_base64);
+          image = { data, mimeType: checkImage(data) };
+        } else {
+          image = await getImage(url!);
+        }
+        const id = await core.sendImage({ ...image, caption });
+        return { content: [{ type: 'text', text: `Sent image (message_id ${id})` }], structuredContent: { message_id: id } };
+      } catch (err) {
+        return errorResult('send the image', err);
       }
     },
   );
@@ -99,9 +133,17 @@ function buildServer(core: AppCore) {
   return server;
 }
 
-export function createApp(opts: { token: string; core: AppCore; signer?: MediaSigner; log: Logger; health?: () => object }) {
+export function createApp(opts: {
+  token: string;
+  core: AppCore;
+  signer?: MediaSigner;
+  fetchImage?: ImageFetcher;
+  log: Logger;
+  health?: () => object;
+}) {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  // Room for a 16 MB image as base64 in send_image
+  app.use(express.json({ limit: '24mb' }));
 
   app.get('/health', (_req, res) => {
     res.json({ ok: true, ...opts.health?.() });
@@ -136,7 +178,7 @@ export function createApp(opts: { token: string; core: AppCore; signer?: MediaSi
 
   // Stateless: a fresh server and transport per request
   app.post('/mcp', async (req, res) => {
-    const server = buildServer(opts.core);
+    const server = buildServer(opts.core, opts.fetchImage ?? ((url) => fetchImage(url)));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => {
       void transport.close();

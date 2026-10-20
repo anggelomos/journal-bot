@@ -1,6 +1,6 @@
 # journal-bot
 
-A WhatsApp journaling core: a Baileys adapter on a spare number, a SQLite log of every message (both sides) with images and audio kept locally, MCP tools for the agent (`send_message`, `send_reaction`, `get_media`), a webhook to a Grok Bot routine for each of my messages and reactions, and an upload of each message to Notion LogsDB as it's stored.
+A WhatsApp journaling core: a Baileys adapter on a spare number, a SQLite log of every message (both sides) with images and audio kept locally, MCP tools for the agent (`send_message`, `send_image`, `send_reaction`, `get_media`), a webhook to a Grok Bot routine for each of my messages and reactions, and an upload of each message to Notion LogsDB as it's stored.
 
 ```
 my phone ──WhatsApp──▶ Baileys adapter ──▶ core ──▶ SQLite (data/journal.db) + files (data/media/, data/voice-notes/)
@@ -72,8 +72,11 @@ The routine webhook takes a JSON body (the xAI docs cap it at 1 MiB) and documen
 | Tool | Input | Returns |
 |---|---|---|
 | `send_message` | `text` (string) | `{ message_id }`; the text result also includes it |
+| `send_image` | exactly one of `image_base64` (string, a data: URL works) or `url` (public http(s) URL), optional `caption` | `{ message_id }` |
 | `send_reaction` | `message_id` (string), `emoji` (string, `""` removes) | `{ message_id }` of the reaction |
 | `get_media` | `message_id` (string) | image content (images) or audio content (audio), base64 with its mime type, plus a text line |
+
+`send_image` takes JPEG, PNG, or WebP up to 16 MB (the type is detected from the bytes). The image is saved to `data/media/`, logged as outgoing, and uploaded to Notion as `ai` with `[image] caption` and the file attached. A `url` is downloaded by the core: only public hosts (anything resolving to a private, loopback, link-local, or Tailscale/CGNAT address is refused, also after redirects), at most 3 redirects, 20 s timeout.
 
 `send_reaction` works on any text, image, or audio message in the journal: mine (`id` from the webhook) or the bot's (`message_id` from `send_message`). Reacting again replaces the reaction.
 

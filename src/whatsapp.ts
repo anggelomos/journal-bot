@@ -222,6 +222,12 @@ export async function startWhatsApp({ authDir, myNumber, botNumber, onMessage, l
       if (!sent?.key.id) throw new Error('WhatsApp returned no message ID');
       return sent.key.id;
     },
+    async sendImage({ data, mimeType, caption }: { data: Buffer; mimeType: string; caption: string }): Promise<string> {
+      if (!sock || !connected) throw new Error('WhatsApp is not connected');
+      const sent = await sock.sendMessage(myJid, { image: data, mimetype: mimeType, ...(caption ? { caption } : {}) });
+      if (!sent?.key.id) throw new Error('WhatsApp returned no message ID');
+      return sent.key.id;
+    },
     async sendReaction(target: { id: string; chatJid: string | null; fromMe: boolean }, emoji: string): Promise<string> {
       if (!sock || !connected) throw new Error('WhatsApp is not connected');
       // React in the chat the message came in on (it may be addressed by LID)

@@ -34,6 +34,7 @@ const core = createCore({
   voiceNotesDir: config.voiceNotesDir,
   mediaDir: config.mediaDir,
   sendText: (text) => wa().sendText(text),
+  sendImage: (image) => wa().sendImage(image),
   sendReaction: (target, emoji) => wa().sendReaction(target, emoji),
   notify: createWebhook(config.webhookUrl, config.webhookKey, log),
   upload: notion?.upload,

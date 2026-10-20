@@ -44,6 +44,8 @@ export type CoreDeps = {
   voiceNotesDir: string;
   mediaDir: string;
   sendText: (text: string) => Promise<string>;
+  /** Sends an image to me; returns its WhatsApp ID */
+  sendImage: (image: { data: Buffer; mimeType: string; caption: string }) => Promise<string>;
   /** Reacts to a message in my chat; returns the reaction's WhatsApp ID */
   sendReaction: (target: { id: string; chatJid: string | null; fromMe: boolean }, emoji: string) => Promise<string>;
   notify: (payload: WebhookPayload) => Promise<void>;
@@ -57,7 +59,7 @@ export type CoreDeps = {
 const MAX_MCP_MEDIA_BYTES = 20 * 1024 * 1024;
 
 export function createCore(deps: CoreDeps) {
-  const { db, voiceNotesDir, mediaDir, sendText, sendReaction, notify, upload, mediaLink, log } = deps;
+  const { db, voiceNotesDir, mediaDir, sendText, sendImage, sendReaction, notify, upload, mediaLink, log } = deps;
 
   // Fire and forget: storing, the webhook, and the MCP reply never wait on Notion
   function uploadLater(rowId: number) {
@@ -162,6 +164,30 @@ export function createCore(deps: CoreDeps) {
       } catch (err) {
         // Not delivered, so it shouldn't end up in the journal
         db.remove(rowId);
+        throw err;
+      }
+    },
+
+    /** Saves and logs an outgoing image, sends it to me, and stores its WhatsApp ID */
+    async sendImage(image: { data: Buffer; mimeType: string; caption?: string }): Promise<string> {
+      const at = new Date();
+      const caption = image.caption?.trim() ?? '';
+      const saved = await saveMedia({ id: 'outgoing image', at, download: async () => image.data }, mediaDir, image.mimeType);
+      if (!saved) throw new Error('could not save the image');
+      const rowId = db.insert({
+        waId: null, direction: 'out', kind: 'image', text: caption || null,
+        filePath: saved.file, mimeType: image.mimeType, createdAt: localIso(at),
+      });
+      if (rowId === null) throw new Error('could not log the outgoing image');
+      try {
+        const waId = await sendImage({ data: image.data, mimeType: image.mimeType, caption });
+        db.setWaId(rowId, waId);
+        log.info({ id: waId, file: saved.file }, 'sent image');
+        uploadLater(rowId);
+        return waId;
+      } catch (err) {
+        db.remove(rowId);
+        await fs.rm(saved.file, { force: true });
         throw err;
       }
     },

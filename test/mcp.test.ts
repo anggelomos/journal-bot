@@ -23,6 +23,7 @@ function fakeCore(over: Partial<AppCore> = {}) {
   const calls: unknown[][] = [];
   const core: AppCore = {
     sendMessage: async (t) => (calls.push(['send', t]), 'WA123'),
+    sendImage: async (img) => (calls.push(['image', img.mimeType, img.data.length, img.caption]), 'IMG1'),
     sendReaction: async (id, emoji) => (calls.push(['react', id, emoji]), 'REACT1'),
     getMedia: async (id) => {
       if (!media[id]) throw new Error(`No image or audio message with ID ${id}`);
@@ -35,8 +36,16 @@ function fakeCore(over: Partial<AppCore> = {}) {
 
 const signer = createMediaSigner('secret');
 
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('rest')]);
+const fetched: string[] = [];
+const fakeFetchImage = async (url: string) => {
+  fetched.push(url);
+  if (url.includes('fail')) throw new Error('example.com is not a public address');
+  return { data: PNG, mimeType: 'image/png' };
+};
+
 async function start(core: AppCore) {
-  const app = createApp({ token: 'secret', core, signer, log: memLog().log });
+  const app = createApp({ token: 'secret', core, signer, fetchImage: fakeFetchImage, log: memLog().log });
   const server = app.listen(0);
   await new Promise((r) => server.once('listening', r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -50,11 +59,13 @@ async function connect(url: URL, token?: string) {
   return client;
 }
 
-test('lists the three tools with their schemas', async () => {
+test('lists the tools with their schemas', async () => {
   const s = await start(fakeCore().core);
   const client = await connect(s.url, 'secret');
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((t) => t.name), ['send_message', 'send_reaction', 'get_media']);
+  assert.deepEqual(tools.map((t) => t.name), ['send_message', 'send_image', 'send_reaction', 'get_media']);
+  assert.deepEqual(Object.keys(tools[1].inputSchema.properties!), ['image_base64', 'url', 'caption']);
+  assert.equal(tools[1].inputSchema.required, undefined);
   const reaction = tools.find((t) => t.name === 'send_reaction')!;
   assert.deepEqual(Object.keys(reaction.inputSchema.properties!), ['message_id', 'emoji']);
   assert.deepEqual(reaction.inputSchema.required, ['message_id', 'emoji']);
@@ -143,5 +154,50 @@ test('/media serves files with a valid signed link or the bearer token, and noth
   assert.equal((await fetch(s.base + createMediaSigner('other').link('I1', 60_000).path)).status, 403);
   assert.equal((await fetch(`${s.base}/media/I1`, { headers: { Authorization: 'Bearer wrong' } })).status, 403);
   assert.equal((await fetch(s.base + signer.link('NOPE', 60_000).path)).status, 404);
+  s.close();
+});
+
+test('send_image sends base64 or URL images with a caption, and explains bad input', async () => {
+  const { core, calls } = fakeCore();
+  const s = await start(core);
+  const client = await connect(s.url, 'secret');
+  const call = (args: Record<string, unknown>) => client.callTool({ name: 'send_image', arguments: args });
+
+  const b64 = await call({ image_base64: PNG.toString('base64'), caption: 'hola' });
+  assert.deepEqual(b64.content, [{ type: 'text', text: 'Sent image (message_id IMG1)' }]);
+  assert.deepEqual(b64.structuredContent, { message_id: 'IMG1' });
+  await call({ image_base64: `data:image/png;base64,${PNG.toString('base64')}` });
+  await call({ url: 'https://example.com/cat.png', caption: 'gato' });
+  assert.deepEqual(calls, [['image', 'image/png', 12, 'hola'], ['image', 'image/png', 12, undefined], ['image', 'image/png', 12, 'gato']]);
+  assert.deepEqual(fetched, ['https://example.com/cat.png']);
+
+  const errors = await Promise.all([
+    call({}),
+    call({ image_base64: PNG.toString('base64'), url: 'https://example.com/x.png' }),
+    call({ image_base64: Buffer.from('not an image').toString('base64') }),
+    call({ image_base64: '***' }),
+    call({ url: 'https://fail.example/x.png' }),
+  ]);
+  assert.deepEqual(errors.map((e) => [e.isError, (e.content as any[])[0].text]), [
+    [true, 'Failed to send the image: give exactly one of image_base64 or url'],
+    [true, 'Failed to send the image: give exactly one of image_base64 or url'],
+    [true, 'Failed to send the image: Not a JPEG, PNG, or WebP image'],
+    [true, 'Failed to send the image: image_base64 is not valid base64'],
+    [true, 'Failed to send the image: example.com is not a public address'],
+  ]);
+  assert.equal(calls.length, 3);
+  await client.close();
+  s.close();
+});
+
+test('send_image accepts a large base64 image through the HTTP endpoint', async () => {
+  const { core, calls } = fakeCore();
+  const s = await start(core);
+  const client = await connect(s.url, 'secret');
+  const big = Buffer.concat([PNG, Buffer.alloc(5 * 1024 * 1024)]);
+  const result = await client.callTool({ name: 'send_image', arguments: { image_base64: big.toString('base64') } });
+  assert.equal(result.isError, undefined);
+  assert.equal(calls[0][2], big.length);
+  await client.close();
   s.close();
 });

@@ -15,6 +15,7 @@ function setup(overrides: Partial<CoreDeps> = {}) {
   const dir = tmpDir();
   const notified: WebhookPayload[] = [];
   const uploaded: number[] = [];
+  const sentImages: { data: Buffer; mimeType: string; caption: string }[] = [];
   const reactions: { target: { id: string; chatJid: string | null; fromMe: boolean }; emoji: string }[] = [];
   const { log, lines } = memLog();
   const core = createCore({
@@ -22,6 +23,7 @@ function setup(overrides: Partial<CoreDeps> = {}) {
     voiceNotesDir: path.join(dir, 'voice-notes'),
     mediaDir: path.join(dir, 'media'),
     sendText: async () => 'OUT1',
+    sendImage: async (img) => (sentImages.push(img), `IMG-OUT${sentImages.length}`),
     sendReaction: async (target, emoji) => (reactions.push({ target, emoji }), `REACT${reactions.length}`),
     notify: async (p) => void notified.push(p),
     upload: async (rowId) => void uploaded.push(rowId),
@@ -29,7 +31,7 @@ function setup(overrides: Partial<CoreDeps> = {}) {
     log,
     ...overrides,
   });
-  return { db, core, notified, uploaded, reactions, dir, lines };
+  return { db, core, notified, uploaded, reactions, sentImages, dir, lines };
 }
 
 const image = (id: string, extra: object = {}) => ({
@@ -223,4 +225,31 @@ test('a failing or hanging Notion upload or webhook never blocks storing or repl
     assert.equal(lines.filter((l) => l.msg === 'notion upload error').length, errors, name);
     assert.equal(lines.filter((l) => l.msg === 'webhook error').length, 2, name);
   }
+});
+
+test('sendImage saves the image to data/media, logs it as outgoing, sends it, and uploads it to Notion', async () => {
+  const { db, core, sentImages, uploaded, notified, dir } = setup();
+  const data = Buffer.from('png-bytes');
+  assert.equal(await core.sendImage({ data, mimeType: 'image/png', caption: '  mirá esto ' }), 'IMG-OUT1');
+  assert.deepEqual(sentImages, [{ data, mimeType: 'image/png', caption: 'mirá esto' }]);
+  const [row] = db.all();
+  assert.deepEqual([row.direction, row.kind, row.text, row.mime_type, row.wa_id], ['out', 'image', 'mirá esto', 'image/png', 'IMG-OUT1']);
+  assert.equal(path.dirname(row.file_path!), path.join(dir, 'media'));
+  assert.match(path.basename(row.file_path!), /^whatsapp_.*\.png$/);
+  assert.equal(fs.readFileSync(row.file_path!, 'utf8'), 'png-bytes');
+  await tick();
+  assert.deepEqual(uploaded, [row.id]);
+  assert.equal(notified.length, 0);
+  // The bot's own image can be fetched and reacted to like any other
+  assert.equal((await core.getMedia('IMG-OUT1')).data.toString(), 'png-bytes');
+
+  await core.sendImage({ data, mimeType: 'image/png' });
+  assert.equal(db.all()[1].text, null);
+});
+
+test('a failed image send leaves no row and no file behind', async () => {
+  const { db, core, dir } = setup({ sendImage: async () => { throw new Error('WhatsApp is not connected'); } });
+  await assert.rejects(core.sendImage({ data: Buffer.from('x'), mimeType: 'image/jpeg' }), /not connected/);
+  assert.equal(db.all().length, 0);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'media')), []);
 });
